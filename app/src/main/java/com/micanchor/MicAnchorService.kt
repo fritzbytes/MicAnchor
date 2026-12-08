@@ -13,6 +13,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import kotlin.concurrent.thread
 
@@ -44,10 +45,17 @@ class MicAnchorService : Service() {
 
         private const val BACKOFF_START_MS = 1_000L
         private const val BACKOFF_MAX_MS = 30_000L
+        private const val ZERO_READ_SLEEP_MS = 20L
+        private const val MAX_CONSECUTIVE_ZERO_READS = 10
+        private const val WATCHDOG_INTERVAL_MS = 2_000L
+        private const val READ_STALL_TIMEOUT_MS = 10_000L
     }
 
     @Volatile private var running = false
+    @Volatile private var activeRecorder: AudioRecord? = null
+    @Volatile private var lastReadAtMs = 0L
     private var worker: Thread? = null
+    private var watchdog: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -63,8 +71,11 @@ class MicAnchorService : Service() {
             startForeground(NOTIF_ID, buildNotification())
             acquireWakeLock()
             running = true
-            worker = thread(name = "mic-anchor", isDaemon = false) { captureLoop() }
+            startThreads()
             Log.i(TAG, "anchor service started")
+        } else if (worker?.isAlive != true) {
+            Log.w(TAG, "worker thread not alive on start, restarting")
+            startThreads()
         }
 
         // Ask the system to restart us if we are killed.
@@ -74,14 +85,54 @@ class MicAnchorService : Service() {
     override fun onDestroy() {
         Log.i(TAG, "anchor service stopping")
         running = false
+        try {
+            activeRecorder?.stop()
+        } catch (_: Throwable) {
+        }
+        watchdog?.interrupt()
+        watchdog = null
         worker?.interrupt()
         worker = null
         releaseWakeLock()
         super.onDestroy()
     }
 
+    private fun startThreads() {
+        if (worker?.isAlive != true) {
+            worker = thread(name = "mic-anchor", isDaemon = false) { captureLoop() }
+        }
+        if (watchdog?.isAlive != true) {
+            watchdog = thread(name = "mic-anchor-watchdog", isDaemon = true) { watchdogLoop() }
+        }
+    }
+
+    private fun watchdogLoop() {
+        var lastStopAttemptForReadAt = 0L
+        while (running) {
+            try {
+                Thread.sleep(WATCHDOG_INTERVAL_MS)
+            } catch (e: InterruptedException) {
+                return
+            }
+            if (!running) return
+
+            val rec = activeRecorder ?: continue
+            val readAt = lastReadAtMs
+            val stalledMs = SystemClock.elapsedRealtime() - readAt
+            if (readAt > 0L && stalledMs > READ_STALL_TIMEOUT_MS && lastStopAttemptForReadAt != readAt) {
+                lastStopAttemptForReadAt = readAt
+                Log.w(TAG, "capture stalled for ${stalledMs}ms, stopping recorder to force reset")
+                try {
+                    rec.stop()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "watchdog stop() threw", t)
+                }
+            }
+        }
+    }
+
     private fun captureLoop() {
-        var backoff = BACKOFF_START_MS
+        var retryDelayMs = 0L
 
         while (running) {
             var recorder: AudioRecord? = null
@@ -91,7 +142,8 @@ class MicAnchorService : Service() {
                     throw IllegalStateException("getMinBufferSize returned $minBuf")
                 }
 
-                // Generous buffer so a scheduling hiccup does not overrun the stream.
+                // Generous ring buffer so scheduling hiccups do not overrun the stream,
+                // while reading smaller chunks keeps stop/restart latency low.
                 val bufSize = minBuf * 4
 
                 recorder = AudioRecord(
@@ -118,20 +170,38 @@ class MicAnchorService : Service() {
                         "channels=${recorder.channelCount} bufSize=$bufSize"
                 )
 
-                backoff = BACKOFF_START_MS
+                lastReadAtMs = SystemClock.elapsedRealtime()
+                activeRecorder = recorder
 
-                val sink = ShortArray(bufSize / 2)
+                val sink = ShortArray((minBuf / 2).coerceAtLeast(1))
+                var zeroReads = 0
                 while (running) {
                     val n = recorder.read(sink, 0, sink.size)
                     if (n < 0) {
                         Log.w(TAG, "read() returned $n, reopening stream")
                         break
                     }
+                    if (n == 0) {
+                        zeroReads++
+                        if (zeroReads >= MAX_CONSECUTIVE_ZERO_READS) {
+                            Log.w(TAG, "read() returned 0 $zeroReads times in a row, reopening stream")
+                            break
+                        }
+                        Thread.sleep(ZERO_READ_SLEEP_MS)
+                        continue
+                    }
+                    zeroReads = 0
+                    retryDelayMs = 0L
+                    lastReadAtMs = SystemClock.elapsedRealtime()
                     // Samples are intentionally discarded. Nothing is stored or transmitted.
                 }
             } catch (t: Throwable) {
+                if (t is InterruptedException && !running) {
+                    return
+                }
                 Log.e(TAG, "capture failed", t)
             } finally {
+                activeRecorder = null
                 try {
                     if (recorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                         recorder.stop()
@@ -147,13 +217,21 @@ class MicAnchorService : Service() {
             }
 
             if (running) {
-                Log.i(TAG, "retrying in ${backoff}ms")
-                try {
-                    Thread.sleep(backoff)
-                } catch (e: InterruptedException) {
-                    return
+                if (retryDelayMs > 0L) {
+                    Log.i(TAG, "retrying in ${retryDelayMs}ms")
+                    try {
+                        Thread.sleep(retryDelayMs)
+                    } catch (e: InterruptedException) {
+                        return
+                    }
+                } else {
+                    Log.i(TAG, "retrying immediately")
                 }
-                backoff = (backoff * 2).coerceAtMost(BACKOFF_MAX_MS)
+                retryDelayMs = if (retryDelayMs == 0L) {
+                    BACKOFF_START_MS
+                } else {
+                    (retryDelayMs * 2).coerceAtMost(BACKOFF_MAX_MS)
+                }
             }
         }
 

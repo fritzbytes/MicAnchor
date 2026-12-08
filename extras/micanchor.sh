@@ -18,13 +18,20 @@ until [ "$(getprop sys.boot_completed)" = "1" ]; do
     sleep 2
 done
 
-# Give the launcher and audio HAL a moment to settle.
-sleep 25
+# Give the audio HAL and ActivityManager a brief moment to settle without
+# waiting so long that a hotword/assistant service wins the mic race.
+sleep 5
 
 echo "$(date): starting $SVC" >> "$LOG"
 
-# API 26+ path first, fall back to the legacy one.
-am start-foreground-service -n "$SVC" >> "$LOG" 2>&1 \
-    || am startservice -n "$SVC" >> "$LOG" 2>&1
+ATTEMPTS=0
+while [ "$ATTEMPTS" -lt 5 ]; do
+    if am start-foreground-service -n "$SVC" >> "$LOG" 2>&1 \
+        || am startservice -n "$SVC" >> "$LOG" 2>&1; then
+        break
+    fi
+    ATTEMPTS=$((ATTEMPTS + 1))
+    sleep 2
+done
 
 exit 0
